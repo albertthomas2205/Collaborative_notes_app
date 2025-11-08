@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Realtime Collaborative Notes</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: 'Segoe UI', Roboto, sans-serif; background: #f9fafb; color:#222; margin:0; padding:0; }
+    header { background:#2563eb; color:#fff; padding:14px 20px; display:flex; justify-content:space-between; align-items:center; }
+    header h1 { font-size:20px; margin:0; }
+    main { display:flex; gap:20px; padding:20px; box-sizing:border-box; height: calc(100vh - 70px); }
+    .panel { background:#fff; border-radius:8px; box-shadow:0 1px 3px rgba(0,0,0,0.08); padding:14px; display:flex; flex-direction:column; overflow:hidden; }
+    .sidebar { width:300px; }
+    .notes-list { flex:1; overflow-y:auto; margin-top:10px; border-top:1px solid #e5e7eb; }
+    .note-item { padding:10px; border-bottom:1px solid #f3f4f6; cursor:pointer; }
+    .note-item:hover { background:#f9fafb; }
+    .editor { flex:1; display:flex; flex-direction:column; overflow:hidden; }
+    .timeline { flex:1; overflow-y:auto; background:#f3f4f6; border-radius:6px; padding:10px; margin-bottom:10px; border:1px solid #ddd; }
+    .message { background:#fff; border-radius:8px; padding:10px; margin-bottom:10px; box-shadow:0 1px 2px rgba(0,0,0,0.05); cursor:pointer; }
+    .message:hover { background:#f0f9ff; }
+    .meta { font-size:12px; color:#666; margin-bottom:4px; }
+    textarea { width:100%; resize:none; border:1px solid #ddd; border-radius:6px; padding:10px; font-family:monospace; font-size:14px; box-sizing:border-box; min-height:100px; margin-bottom:8px; }
+    button { background:#2563eb; color:#fff; border:none; border-radius:6px; padding:8px 12px; cursor:pointer; font-size:14px; }
+    button:disabled { opacity:0.5; cursor:not-allowed; }
+    .toolbar { display:flex; gap:8px; margin-bottom:8px; flex-wrap:wrap; }
+    .collabs { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; margin-bottom:10px; }
+    .pill { background:#e0f2fe; color:#0369a1; border-radius:999px; padding:4px 10px; font-size:13px; }
+    .indicator { font-size:13px; margin-top:6px; color:#555; }
+    .pagination { display:flex; gap:8px; align-items:center; margin-bottom:8px; justify-content:flex-end; }
+    .small-muted { color:#666; font-size:13px; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Realtime Collaborative Notes</h1>
+  <div>
+    <span id="usernameDisplay"></span>
+    <button onclick="logout()">Logout</button>
+  </div>
+</header>
+
+<main>
+  <div class="panel sidebar">
+    <input id="newTitle" placeholder="New note title..." />
+    <button onclick="createNote()">Create Note</button>
+    <div class="notes-list" id="notesList" aria-live="polite"></div>
+  </div>
+
+  <div class="panel editor" role="main">
+    <h2 id="noteTitle">Select a note</h2>
+    <div class="collabs" id="collaborators" aria-live="polite"></div>
+
+    <div class="toolbar">
+      <button id="saveBtn" onclick="saveNote()" disabled>💾 Save</button>
+      <button id="shareBtn" onclick="toggleShare()" disabled>👥 Share</button>
+      <button id="versionsBtn" onclick="toggleVersions()" disabled>🕓 Versions</button>
+      <div id="lockIndicator" class="small-muted" style="margin-left:8px;"></div>
+    </div>
+
+    <div id="timelineControls" class="pagination" style="display:none;">
+      <button id="prevPageBtn" onclick="changeVerPage(-1)">Prev</button>
+      <button id="nextPageBtn" onclick="changeVerPage(1)">Next</button>
+    </div>
+
+    <div class="timeline" id="contentTimeline" aria-live="polite"></div>
+    <textarea id="noteContent" placeholder="Click a message to edit or type new content..." disabled></textarea>
+    <div class="indicator">
+      <span id="typingIndicator"></span>
+    </div>
+
+    <div id="bottomPanel">
+      <div id="sharePanel" style="display:none; margin-top:10px;">
+        <h4>Share Note</h4>
+        <input id="shareUser" placeholder="Collaborator username or email" />
+        <button onclick="addCollaborator()">Add</button>
+        <div id="shareMsg" class="small-muted"></div>
+      </div>
+
+      <div id="versionPanel" style="display:none; margin-top:10px;">
+        <h4>Version History (paginated)</h4>
+        <div id="versionList" class="small-muted"></div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script>
+const API = '/api';
+let token = localStorage.getItem('access_token');
+let username = localStorage.getItem('username');
+
+if (!username) {
+    alert('No username found. Please login.');
+    window.location.href = '/login/';
+} else {
+    document.getElementById('usernameDisplay').innerText = `Hi, ${username}`;
+}
+
+let ws = null;
+let currentNote = null;
+let typingTimer = null;
+let editingVersionId = null;
+let verPage = 1;
+const VER_PAGE_SIZE = 8;
+let verCache = {};
+
+function headers() {
+  return { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' };
+}
+
+function safeDateParse(s) {
+  if (!s) return null;
+  const d = new Date(s);
+  if (!isNaN(d.getTime())) return d;
+  const n = Number(s);
+  if (!isNaN(n)) return new Date(n < 1e12 ? n * 1000 : n);
+  return null;
+}
+
+function formatTS(obj) {
+  if (!obj) return '';
+  const s = obj.timestamp || obj.updated_at || obj.created_at || obj.time || obj.ts || obj;
+  const d = safeDateParse(s);
+  if (!d) return '';
+  return d.toLocaleString();
+}
+
+
+
+
+
+function appendTimelineMessage(content, user, ts) {
+    const container = document.getElementById('contentTimeline');
+    const msg = document.createElement('div');
+    msg.className = 'message';
+    
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.innerText = `${user} • ${ts.toLocaleString()}`;
+    
+    const body = document.createElement('div');
+    body.innerHTML = content ? escapeHtml(content).replace(/\n/g,'<br/>') : '<em>(empty)</em>';
+    
+    msg.appendChild(meta);
+    msg.appendChild(body);
+
+    // Clicking loads content for editing
+    msg.onclick = () => {
+        document.getElementById('noteContent').value = content || '';
+        editingVersionId = null;
+        const ta = document.getElementById('noteContent');
+        ta.focus();
+        ta.selectionStart = ta.selectionEnd = ta.value.length;
+    };
+
+    container.prepend(msg);  // newest at top
+}
+
+
+/* ---------- notes list / create ---------- */
+
+async function fetchNotes() {
+  try {
+    const res = await fetch(`${API}/notes/`, { headers: headers() });
+    const data = await res.json();
+    const list = document.getElementById('notesList');
+    list.innerHTML = '';
+    data.forEach(n => {
+      const div = document.createElement('div');
+      div.className = 'note-item';
+      div.innerHTML = `<strong>${escapeHtml(n.title)}</strong><br><small class="small-muted">${formatTS(n)}</small>`;
+      div.onclick = () => openNote(n.id);
+      list.appendChild(div);
+    });
+  } catch (e) { console.error('fetchNotes', e); }
+}
+
+async function createNote() {
+  const title = document.getElementById('newTitle').value.trim();
+  if (!title) return alert('Enter a title');
+  try {
+    const res = await fetch(`${API}/notes/`, { method:'POST', headers: headers(), body: JSON.stringify({ title }) });
+    await fetchNotes();
+    document.getElementById('newTitle').value = '';
+  } catch (e) { console.error(e); }
+}
+
+/* ---------- open note, timeline, pagination ---------- */
+
+async function openNote(id) {
+  if (ws) { ws.close(); ws = null; }
+  try {
+    const res = await fetch(`${API}/notes/${id}/`, { headers: headers() });
+    const note = await res.json();
+    currentNote = note;
+    editingVersionId = null;
+    verPage = 1;
+    document.getElementById('noteTitle').innerText = note.title || 'Untitled';
+    document.getElementById('saveBtn').disabled = false;
+    document.getElementById('shareBtn').disabled = false;
+    document.getElementById('versionsBtn').disabled = false;
+    document.getElementById('noteContent').disabled = false;
+    document.getElementById('noteContent').value = '';
+    renderCollaborators(note.collaborators || []);
+    await loadTimeline(id, verPage);
+    connectWS(id);
+  } catch (e) { console.error('openNote', e); alert('Failed to open note.'); }
+}
+
+function renderCollaborators(collabs) {
+  const el = document.getElementById('collaborators');
+  el.innerHTML = '';
+  (collabs || []).forEach(c => {
+    const pill = document.createElement('div');
+    pill.className = 'pill';
+    pill.innerText = c;
+    el.appendChild(pill);
+  });
+}
+
+function cacheVerPage(noteId, page, data) {
+  verCache[noteId] = verCache[noteId] || {};
+  verCache[noteId][page] = { ts: Date.now(), data };
+}
+
+async function loadTimeline(noteId, page=1) {
+  const cached = verCache[noteId] && verCache[noteId][page];
+  if (cached && (Date.now() - cached.ts) < 20_000) { renderTimeline(cached.data); return; }
+  try {
+    const res = await fetch(`${API}/notes/${noteId}/versions/?page=${page}&page_size=${VER_PAGE_SIZE}`, { headers: headers() });
+    const data = await res.json();
+    cacheVerPage(noteId, page, data);
+    renderTimeline(data);
+  } catch (e) { console.error('loadTimeline', e); }
+}
+
+function renderTimeline(data) {
+  const container = document.getElementById('contentTimeline');
+  container.innerHTML = '';
+  const results = data.results || [];
+  results.forEach(v => {
+    const msg = document.createElement('div');
+    msg.className = 'message';
+    const who = escapeHtml(v.updated_by || v.owner || v.user || 'Unknown');
+    const ts = formatTS(v);
+    const meta = document.createElement('div'); meta.className='meta'; meta.innerText=`${who} • ${ts}`;
+    const body = document.createElement('div'); body.innerHTML = v.content ? escapeHtml(v.content).replace(/\n/g,'<br/>') : '<em>(empty)</em>';
+    msg.appendChild(meta); msg.appendChild(body);
+    msg.onclick = () => {
+      document.getElementById('noteContent').value = v.content || '';
+      editingVersionId = v.id;
+      const ta = document.getElementById('noteContent'); ta.focus(); ta.selectionStart = ta.selectionEnd = ta.value.length;
+    };
+    container.appendChild(msg);
+  });
+  const controls = document.getElementById('timelineControls');
+  controls.style.display = 'flex';
+  document.getElementById('prevPageBtn').disabled = !data.previous;
+  document.getElementById('nextPageBtn').disabled = !data.next;
+  container.scrollTop = 0;
+}
+
+function changeVerPage(delta) {
+  verPage = Math.max(1, verPage + delta);
+  loadTimeline(currentNote.id, verPage);
+}
+
+/* ---------- WebSocket ---------- */
+
+function connectWS(noteId) {
+  if (!username) return alert('No username found');
+  if (ws) ws.close();
+  const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = `${protocol}://${window.location.host}/ws/notes/${noteId}/?username=${encodeURIComponent(username)}`;
+  ws = new WebSocket(url);
+
+  ws.onopen = () => console.log('WS connected to', url);
+  ws.onclose = e => console.log('WS closed', e);
+  ws.onerror = e => console.error('WS error', e);
+
+ws.onmessage = evt => {
+    try {
+        const data = JSON.parse(evt.data);
+        if (data.type === 'typing') {
+            const users = (data.users || []).filter(u => u !== username);
+            document.getElementById('typingIndicator').innerText = users.length ? `${users.join(', ')} typing...` : '';
+        } else if (data.type === 'message') {
+            // Add new message to timeline immediately
+            appendTimelineMessage(data.message, data.from_user, new Date());
+        }
+    } catch(e) { console.error('ws parse', e, evt.data); }
+};
+
+  const ta = document.getElementById('noteContent');
+  ta.addEventListener('input', () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type:'typing', status:'start' }));
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type:'typing', status:'stop' }));
+    }, 1200);
+  });
+}
+
+/* ---------- save / share / logout ---------- */
+
+async function saveNote() {
+    if (!currentNote) return alert('Open a note first');
+
+    const content = document.getElementById('noteContent').value.trim();  // trim whitespace
+
+    if (!content) {
+        return alert('Cannot save empty content');
+    }
+
+    try {
+        // Always save to the note itself; a new version will be created
+        const endpoint = `${API}/notes/${currentNote.id}/`;
+        const method = 'PUT';
+        const res = await fetch(endpoint, { method, headers: headers(), body: JSON.stringify({ content }) });
+        if (!res.ok) {
+            const err = await res.json().catch(()=>null);
+            return alert('Save failed: ' + (err?.detail || res.status));
+        }
+
+        // Clear textarea
+        document.getElementById('noteContent').value = '';
+
+        // Send WebSocket update to all clients
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type:'content_update', content, from_user: username, version: Date.now() }));
+        }
+
+        // Reload timeline first page
+        loadTimeline(currentNote.id, 1);
+
+    } catch(e) { console.error('saveNote', e); alert('Save error'); }
+}
+
+
+
+
+function toggleShare() {
+  const sp = document.getElementById('sharePanel');
+  sp.style.display = sp.style.display==='none'?'block':'none';
+  document.getElementById('versionPanel').style.display='none';
+}
+
+async function addCollaborator() {
+  const user = document.getElementById('shareUser').value.trim();
+  if (!user) return alert('Enter collaborator username/email');
+  try {
+    await fetch(`${API}/notes/${currentNote.id}/share/`, { method:'POST', headers: headers(), body: JSON.stringify({ collaborator:user }) });
+    document.getElementById('shareMsg').innerText = 'Added';
+    const note = await (await fetch(`${API}/notes/${currentNote.id}/`, { headers: headers() })).json();
+    renderCollaborators(note.collaborators || []);
+  } catch(e) { console.error(e); }
+}
+
+function toggleVersions() {
+  const panel = document.getElementById('versionPanel');
+  panel.style.display = panel.style.display==='none'?'block':'none';
+  document.getElementById('sharePanel').style.display='none';
+}
+
+function escapeHtml(str) {
+  if (str == null) return '';
+  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function logout() {
+  localStorage.clear();
+  window.location.href='/';
+}
+
+/* ---------- init ---------- */
+fetchNotes();
+</script>
+</body>
+</html>
